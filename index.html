@@ -282,6 +282,8 @@
     border-top:1px solid var(--border);
     padding:14px 20px 10px;
   }
+  .save-status{font-size:12.5px;font-weight:600;color:var(--text-muted);text-align:center;margin:0 0 9px;}
+  .save-status.ok{color:var(--cal-trained);}
   .btn-save{
     width:100%;appearance:none;border:none;cursor:pointer;
     background:var(--accent);color:#F2FBF9;
@@ -572,7 +574,8 @@
   </div>
 
   <div class="save-bar" id="trainingSaveBar" style="display:none;">
-    <button class="btn-save" id="saveTrainingBtn">Training opslaan</button>
+    <div class="save-status" id="saveStatus"></div>
+    <button class="btn-save" id="saveTrainingBtn">Training afronden</button>
   </div>
 
   <nav class="bottomnav" id="bottomnav">
@@ -684,7 +687,7 @@
   function suggestedDayId(){
     if (days.length === 1) return days[0].id;
     for (var i = history.length - 1; i >= 0; i--){
-      if (history[i].dayId){
+      if (history[i].dayId && !history[i].inProgress){
         for (var j = 0; j < days.length; j++){
           if (days[j].id === history[i].dayId) return days[(j + 1) % days.length].id;
         }
@@ -783,17 +786,52 @@
   // ---------- Trainingsscherm ----------
   var exerciseListEl = document.getElementById('exerciseList');
   var DRAFT_KEY = 'gymapp_draft_v1';
-  var DRAFT_MAX_AGE = 18 * 3600 * 1000; // een onafgemaakte training blijft 18 uur bewaard
   var trainingState = {}; // per oefening-index: { n: aantal sets, sets: { 1:{w,r,done,touched}, ... } }
   var lastByIdx = {};     // vorige keer, per oefening-index (alleen om te tonen)
   var draftByEx = {};     // onafgemaakte invoer per oefening-id (blijft bewaard, ook na afsluiten van de app)
 
+  // Elke afgevinkte set staat direct in Historie als lopende training (inProgress).
+  // Na 4 uur zonder activiteit is die training vanzelf afgerond; "Training afronden" kan ook.
+  var SESSION_IDLE_MS = 4 * 3600 * 1000;
+
+  function openSessionIndex(){
+    for (var i = history.length - 1; i >= 0; i--){ if (history[i].inProgress) return i; }
+    return -1;
+  }
+  function openSession(){ var i = openSessionIndex(); return i === -1 ? null : history[i]; }
+
+  // Sluit de lopende training af (blijft gewoon in Historie staan).
+  function closeOpenSession(){
+    var idx = openSessionIndex();
+    if (idx === -1) return;
+    var sess = history[idx];
+    delete sess.inProgress; delete sess.updatedAt;
+    saveJSON(HISTORY_KEY, history);
+    var d = sess.dayId ? dayById(sess.dayId) : null;
+    if (d) d.exercises.forEach(function(ex){ delete draftByEx[ex.id]; });
+  }
+
+  // Is de lopende training al lang niet aangeraakt? Dan afsluiten.
+  function expireStaleSession(){
+    var sess = openSession();
+    if (!sess) return false;
+    if (Date.now() - (sess.updatedAt || 0) < SESSION_IDLE_MS) return false;
+    closeOpenSession();
+    clearDraft();
+    return true;
+  }
+
   (function loadDraft(){
     var d = loadJSON(DRAFT_KEY, null);
-    if (d && d.byEx && d.ts && (Date.now() - d.ts) < DRAFT_MAX_AGE){
+    if (d && d.byEx && d.ts && (Date.now() - d.ts) < SESSION_IDLE_MS){
       draftByEx = d.byEx;
       if (d.dayId && dayById(d.dayId)) trainingDayId = d.dayId;
+    } else if (d){
+      try { localStorage.removeItem(DRAFT_KEY); } catch(e){}
     }
+    expireStaleSession();
+    var os = openSession();
+    if (os && os.dayId && dayById(os.dayId)) trainingDayId = os.dayId; // hervat de dag waar je mee bezig was
   })();
 
   function fmtNum(n){ return String(n).replace('.', ','); }
@@ -849,6 +887,74 @@
     if (!any){ try { localStorage.removeItem(DRAFT_KEY); } catch(e){} return; }
     saveJSON(DRAFT_KEY, { ts: Date.now(), dayId: trainingDay().id, byEx: draftByEx });
   }
+  function loggedExercisesFromState(){
+    var out = [];
+    trainingDay().exercises.forEach(function(ex, i){
+      var st = trainingState[i];
+      if (!st) return;
+      var logged = [];
+      for (var s = 1; s <= st.n; s++){
+        var set = st.sets[s];
+        if (set && set.done) logged.push({ w: set.w || 0, r: set.r || 0 });
+      }
+      if (!logged.length) return;
+      var top = topSet(logged);
+      out.push({
+        id: ex.id, name: ex.name, weight: top.w, reps: top.r,
+        sets: logged, setsDone: logged.length, setsTarget: Math.max(parseInt(ex.sets, 10) || logged.length, logged.length)
+      });
+    });
+    return out;
+  }
+
+  // Schrijft de afgevinkte sets meteen weg naar Historie (als lopende training).
+  function syncOpenSession(){
+    var day = trainingDay();
+    var exs = loggedExercisesFromState();
+    var idx = openSessionIndex();
+
+    if (idx !== -1 && history[idx].dayId !== day.id){
+      if (!exs.length) return;        // alleen kijken naar een andere dag verandert niets
+      closeOpenSession();             // je begint aan een andere dag: de vorige training is klaar
+      idx = -1;
+    }
+    if (idx === -1){
+      if (!exs.length) return;
+      var d = todayISO();
+      history.push({ date: d, dayId: day.id, dayName: day.name, exercises: exs, inProgress: true, updatedAt: Date.now() });
+      var pi = planned.indexOf(d);
+      if (pi !== -1){ planned.splice(pi, 1); saveJSON(PLANNED_KEY, planned); }
+    } else if (!exs.length){
+      history.splice(idx, 1);         // alle vinkjes weer weg: geen lege training bewaren
+    } else {
+      history[idx].exercises = exs;
+      history[idx].updatedAt = Date.now();
+    }
+    saveJSON(HISTORY_KEY, history);
+    refreshAfterSync();
+  }
+
+  function refreshAfterSync(){
+    renderHome();
+    renderHistorie();
+    renderKalender();
+    updateSaveStatus();
+  }
+
+  function updateSaveStatus(){
+    var el = document.getElementById('saveStatus');
+    if (!el) return;
+    var os = openSession();
+    var n = os ? os.exercises.reduce(function(sum, e){ return sum + e.setsDone; }, 0) : 0;
+    if (n){
+      el.textContent = '✓ ' + n + (n === 1 ? ' set' : ' sets') + ' bewaard in Historie';
+      el.className = 'save-status ok';
+    } else {
+      el.textContent = 'Elke set die je afvinkt wordt direct bewaard';
+      el.className = 'save-status';
+    }
+  }
+
   function clearDraft(){
     draftByEx = {};
     try { localStorage.removeItem(DRAFT_KEY); } catch(e){}
@@ -887,6 +993,16 @@
     var st = { n: draft && draft.n ? draft.n : base, sets: {} };
     if (draft){
       Object.keys(draft.sets).forEach(function(k){ st.sets[k] = Object.assign({}, draft.sets[k]); });
+    } else {
+      var os = openSession();
+      if (os && os.dayId === trainingDay().id){
+        var oe = null;
+        os.exercises.forEach(function(x){ if (x.id === ex.id) oe = x; });
+        if (oe && oe.sets){
+          st.n = Math.max(st.n, oe.sets.length);
+          oe.sets.forEach(function(x, k){ st.sets[k + 1] = { w: x.w, r: x.r, done: true, touched: true }; });
+        }
+      }
     }
     for (var s = 1; s <= st.n; s++){
       if (!st.sets[s]){
@@ -992,12 +1108,14 @@
       var nxt = st.sets[s + 1];
       if (nxt && !nxt.done && !nxt.touched){ nxt.w = set.w; nxt.r = set.r; }
       persistDraft();
+      syncOpenSession();
       renderExCard(i);
       startRest(restSecondsFor(ex));
-      toast('Set ' + s + ' opgeslagen ✓');
+      toast('Set ' + s + ' bewaard ✓');
     } else {
       set.done = false;
       persistDraft();
+      syncOpenSession();
       renderExCard(i);
     }
   }
@@ -1037,6 +1155,9 @@
       var row = inp.closest('.set-row');
       var sub = row && row.querySelector('.set-sub');
       if (sub) sub.textContent = longSet(set.w || 0, set.r || 0);
+      persistDraft();
+      syncOpenSession();
+      return;
     }
     persistDraft();
   });
@@ -1120,43 +1241,39 @@
   document.addEventListener('visibilitychange', function(){ if (!document.hidden) tickRest(); });
 
   document.getElementById('saveTrainingBtn').addEventListener('click', function(){
-    var day = trainingDay();
-    if (!day.exercises.length){ toast('Deze dag heeft nog geen oefeningen'); return; }
-    var session = { date: todayISO(), dayId: day.id, dayName: day.name, exercises: [] };
-    day.exercises.forEach(function(ex, i){
-      var st = trainingState[i];
-      var logged = [];
-      for (var s = 1; s <= st.n; s++){
-        var set = st.sets[s];
-        if (set && set.done) logged.push({ w: set.w || 0, r: set.r || 0 });
-      }
-      if (!logged.length) return;
-      var top = topSet(logged);
-      session.exercises.push({
-        id: ex.id, name: ex.name, weight: top.w, reps: top.r,
-        sets: logged, setsDone: logged.length, setsTarget: Math.max(parseInt(ex.sets, 10) || logged.length, logged.length)
-      });
-    });
-    if (!session.exercises.length){ toast('Vink eerst minstens één set af'); return; }
-    history.push(session);
-    saveJSON(HISTORY_KEY, history);
+    var os = openSession();
+    if (!os){ toast('Vink eerst minstens één set af'); return; }
+    closeOpenSession();
     clearDraft();
     stopRest();
     trainingDayId = suggestedDayId(); // na deze training is de volgende dag aan de beurt
-    var plannedIdx = planned.indexOf(session.date);
-    if (plannedIdx !== -1){ planned.splice(plannedIdx, 1); saveJSON(PLANNED_KEY, planned); }
-    toast('Training opgeslagen ✓');
+    toast('Training afgerond ✓');
     renderHome();
     renderHistorie();
     renderKalender();
     buildTrainingScreen();
+    updateSaveStatus();
     goTo('home');
+  });
+
+  // Terug in de app na een tijdje weg? Is de training intussen verlopen, dan begint er een nieuwe.
+  document.addEventListener('visibilitychange', function(){
+    if (document.hidden) return;
+    if (expireStaleSession()){
+      trainingDayId = suggestedDayId();
+      buildTrainingScreen();
+      refreshAfterSync();
+    }
   });
 
   // ---------- Home ----------
   function renderHome(){
     var heroText = document.getElementById('heroText');
-    if (days.length > 1){
+    var running = openSession();
+    if (running){
+      var runSets = running.exercises.reduce(function(sum, e){ return sum + e.setsDone; }, 0);
+      heroText.textContent = 'Training bezig' + (days.length > 1 && dayLabel(running) ? ' (' + dayLabel(running) + ')' : '') + ' · ' + runSets + (runSets === 1 ? ' set' : ' sets') + ' bewaard.';
+    } else if (days.length > 1){
       var nextDay = dayById(suggestedDayId());
       heroText.textContent = 'Aan de beurt: ' + nextDay.name + ' · ' + nextDay.exercises.length + (nextDay.exercises.length === 1 ? ' oefening.' : ' oefeningen.');
     } else {
@@ -1213,13 +1330,15 @@
     var html = '';
     for (var i = history.length - 1; i >= 0; i--){
       var session = history[i];
-      var isEditing = editingSessionIndex === i;
+      var isEditing = editingSessionIndex === i && !session.inProgress;
       html += '<div class="card hist-card">' +
         '<div class="hist-card-head"><div><div class="hist-date">' + formatDateNL(session.date) + '</div>' +
         (days.length > 1 && dayLabel(session) ? '<div class="hist-day">' + escapeHtml(dayLabel(session)) + '</div>' : '') + '</div>' +
-        (isEditing
-          ? ''
-          : '<button type="button" class="hist-edit-btn" data-edit-session="' + i + '">Bewerken</button>') +
+        (session.inProgress
+          ? '<span class="pill">Bezig</span>'
+          : (isEditing
+            ? ''
+            : '<button type="button" class="hist-edit-btn" data-edit-session="' + i + '">Bewerken</button>')) +
         '</div>';
 
       if (isEditing){
@@ -1991,6 +2110,7 @@
   renderHome();
   renderHistorie();
   renderVoortgang();
+  updateSaveStatus();
 })();
 </script>
 </body>
